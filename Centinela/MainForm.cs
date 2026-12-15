@@ -197,8 +197,7 @@ public sealed class MainForm : Form
     private void Ui(Action a)
     {
         try { if (!IsDisposed && IsHandleCreated) BeginInvoke(a); }
-        catch (InvalidOperationException) { }
-        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { } // incluye ObjectDisposedException
     }
 
     // ---------- Estado / ajustes ----------
