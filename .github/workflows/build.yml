@@ -1,0 +1,38 @@
+name: Compilar launcher
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Publicar Centinela.exe (un solo archivo, no necesita instalar .NET)
+        run: >
+          dotnet publish Centinela/Centinela.csproj -c Release -r win-x64
+          --self-contained true -p:PublishSingleFile=true -o publish
+
+      - name: Calcular SHA-256 (para la lista de launchers permitidos en el panel)
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash publish/Centinela.exe -Algorithm SHA256).Hash.ToLower()
+          $size = [math]::Round((Get-Item publish/Centinela.exe).Length / 1MB, 1)
+          "## Centinela.exe compilado" >> $env:GITHUB_STEP_SUMMARY
+          "" >> $env:GITHUB_STEP_SUMMARY
+          "Tamaño: $size MB" >> $env:GITHUB_STEP_SUMMARY
+          "" >> $env:GITHUB_STEP_SUMMARY
+          "SHA-256: ``$h``" >> $env:GITHUB_STEP_SUMMARY
+          Write-Host "SHA-256: $h"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Centinela
+          path: publish/Centinela.exe

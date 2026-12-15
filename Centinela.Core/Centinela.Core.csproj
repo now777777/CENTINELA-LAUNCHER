@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Centinela.Core</RootNamespace>
+    <!-- Sin paquetes NuGet: solo la librería base de .NET. -->
+  </PropertyGroup>
+
+</Project>
