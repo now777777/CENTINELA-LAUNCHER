@@ -1,3 +1,7 @@
+using System.Diagnostics;
+using System.Drawing.Drawing2D;
+using System.Reflection;
+using System.Runtime.InteropServices;
 using Centinela.Core;
 
 namespace Centinela;
@@ -5,98 +9,231 @@ namespace Centinela;
 /// <summary>Ventana única del launcher. Toda la lógica vive en Centinela.Core (GameSession).</summary>
 public sealed class MainForm : Form
 {
-    private static readonly Color Bg = Color.FromArgb(15, 17, 19);
-    private static readonly Color Panel = Color.FromArgb(23, 26, 29);
-    private static readonly Color Line = Color.FromArgb(38, 42, 47);
-    private static readonly Color Fg = Color.FromArgb(230, 228, 223);
-    private static readonly Color Muted = Color.FromArgb(139, 143, 148);
-    private static readonly Color Accent = Color.FromArgb(201, 162, 39);
-    private static readonly Color Ok = Color.FromArgb(76, 175, 122);
-    private static readonly Color Warn = Color.FromArgb(217, 164, 59);
-    private static readonly Color Bad = Color.FromArgb(214, 90, 74);
+    private const int W = 460, H = 748;      // tamaño base a 96 dpi
+    private const int HeaderH = 94;
+    private const int Pad = 28, Content = W - Pad * 2;
 
-    private readonly TextBox _gamePath = Input();
-    private readonly TextBox _server = Input();
-    private readonly TextBox _serverPass = Input(password: true);
-    private readonly TextBox _nick = Input();
-    private readonly TextBox _userId = Input();
-    private readonly TextBox _apiKey = Input(password: true);
-    private readonly Button _connect = new();
-    private readonly Label _status = new();
+    [DllImport("user32.dll")] private static extern bool ReleaseCapture();
+    [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, int lParam);
+
+    private readonly InputBox _gamePath = new(false, @"C:\...\openmohaa.exe");
+    private readonly InputBox _server = new(false, "ip:puerto");
+    private readonly InputBox _serverPass = new(true, "Si el servidor la pide");
+    private readonly InputBox _nick = new(false, "Tu nombre en el juego");
+    private readonly InputBox _userId = new(false, "Número de tu cuenta");
+    private readonly InputBox _apiKey = new(true, "ac_...");
+    private readonly FlatButton _connect = new() { Kind = BtnKind.Primary, Radius = 14, Font = Theme.BigButtonText, Text = "JUGAR CON CENTINELA" };
+    private readonly StatusCard _status = new();
     private readonly TextBox _log = new();
+    private readonly Label _footDot = new();
+    private readonly Label _footText = new();
 
     private readonly Settings _settings = Settings.Load();
     private CancellationTokenSource? _cts;
     private Task? _running;
+    private Image? _logo;
 
     public MainForm()
     {
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoScaleMode = AutoScaleMode.Dpi;
         Text = $"{AppInfo.Name} {AppInfo.Version}";
-        BackColor = Bg;
-        ForeColor = Fg;
-        Font = new Font("Segoe UI", 9.5f);
-        FormBorderStyle = FormBorderStyle.FixedSingle;
-        MaximizeBox = false;
+        FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(520, 640);
+        MaximizeBox = false;
+        DoubleBuffered = true;
+        BackColor = Theme.Bg;
+        ForeColor = Theme.Text;
+        Font = Theme.Body;
+        ClientSize = new Size(W, H);
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
+        _logo = LoadLogo();
 
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22), ColumnCount = 1, BackColor = Bg, AutoScroll = true };
-        Controls.Add(layout);
+        BuildHeader();
+        BuildForm();
 
-        var title = new Label { Text = "CENTINELA", Font = new Font("Segoe UI", 18f, FontStyle.Bold), ForeColor = Fg, AutoSize = true, Margin = new Padding(0, 0, 0, 0) };
-        var subtitle = new Label { Text = "MOHAAX · Anticheat para OpenMoHAA", ForeColor = Muted, AutoSize = true, Margin = new Padding(2, 0, 0, 14) };
-        layout.Controls.Add(title);
-        layout.Controls.Add(subtitle);
+        LoadSettings();
+        AcceptButton = _connect;
+        FormClosing += OnClosing;
+        Shown += async (_, _) => await CheckVersionAsync();
+        SetStatus(SessionState.Idle, "Elige tu servidor y pulsa el botón. Centinela revisará tus archivos antes de entrar.");
+        SetFooter(Theme.Faint, "Conectando con el servidor Centinela…");
+    }
 
-        layout.Controls.Add(Section("JUEGO"));
-        var browse = SmallButton("Buscar...");
+    // ---------- Construcción de la ventana ----------
+
+    private void BuildHeader()
+    {
+        var logo = new PictureBox { Image = _logo, SizeMode = PictureBoxSizeMode.Zoom, BackColor = Color.Transparent, TabStop = false };
+        Place(logo, Pad, 22, 52, 52);
+
+        var title = new Label { Text = "CENTINELA", Font = Theme.Title, ForeColor = Theme.Text, BackColor = Color.Transparent, AutoSize = true };
+        Place(title, 90, 16, 0, 0);
+        int titleW = TextRenderer.MeasureText("CENTINELA", Theme.Title).Width;
+
+        var pill = new Pill("ANTICHEAT");
+        Place(pill, 90 + titleW + 4, 26, pill.Width, pill.Height);
+
+        var sub = new Label { Text = "MOHAAX.CL  ·  Medal of Honor: Allied Assault", Font = Theme.Small, ForeColor = Theme.Dim, BackColor = Color.Transparent, AutoSize = true };
+        Place(sub, 92, 58, 0, 0);
+
+        var min = new GlyphButton { IsClose = false };
+        Place(min, W - Pad - 34 - 40, 28, 34, 34);
+        min.Click += (_, _) => WindowState = FormWindowState.Minimized;
+        var close = new GlyphButton { IsClose = true };
+        Place(close, W - Pad - 34, 28, 34, 34);
+        close.Click += (_, _) => Close();
+
+        foreach (Control c in new Control[] { logo, title, sub, pill }) c.MouseDown += (_, e) => { if (e.Button == MouseButtons.Left) StartDrag(); };
+    }
+
+    private void BuildForm()
+    {
+        int y = HeaderH + 18;
+
+        Place(Caption("RUTA DE OPENMOHAA.EXE"), Pad, y, Content, 16);
+        Place(_gamePath, Pad, y + 20, Content - 108, 44);
+        var browse = new FlatButton { Kind = BtnKind.Ghost, Text = "EXAMINAR", Radius = 10, Font = Theme.Caption };
         browse.Click += (_, _) => BrowseGame();
-        layout.Controls.Add(Field("Ruta de openmohaa.exe", _gamePath, browse));
+        Place(browse, Pad + Content - 100, y + 20, 100, 44);
 
-        layout.Controls.Add(Section("SERVIDOR"));
-        layout.Controls.Add(Field("Dirección (ip:puerto)", _server));
-        layout.Controls.Add(Field("Contraseña del servidor (si tiene)", _serverPass));
-        layout.Controls.Add(Field("Nickname", _nick));
+        y += 78;
+        int half = (Content - 12) / 2;
+        Place(Caption("NICKNAME"), Pad, y, half, 16);
+        Place(_nick, Pad, y + 20, half, 44);
+        Place(Caption("ID DE CUENTA"), Pad + half + 12, y, half, 16);
+        Place(_userId, Pad + half + 12, y + 20, half, 44);
 
-        layout.Controls.Add(Section("CUENTA ANTICHEAT"));
-        layout.Controls.Add(Field("User ID", _userId));
-        layout.Controls.Add(Field("API key", _apiKey));
+        y += 78;
+        Place(Caption("API KEY"), Pad, y, Content, 16);
+        Place(_apiKey, Pad, y + 20, Content, 44);
 
-        _connect.Text = "CONECTAR";
-        _connect.Height = 42;
-        _connect.Dock = DockStyle.Top;
-        _connect.FlatStyle = FlatStyle.Flat;
-        _connect.FlatAppearance.BorderSize = 0;
-        _connect.BackColor = Accent;
-        _connect.ForeColor = Color.FromArgb(17, 17, 17);
-        _connect.Font = new Font("Segoe UI", 10.5f, FontStyle.Bold);
-        _connect.Margin = new Padding(0, 14, 0, 8);
-        _connect.Cursor = Cursors.Hand;
+        y += 78;
+        Place(Caption("IP DEL SERVIDOR"), Pad, y, half, 16);
+        Place(_server, Pad, y + 20, half, 44);
+        Place(Caption("CONTRASEÑA DEL SERVIDOR"), Pad + half + 12, y, half, 16);
+        Place(_serverPass, Pad + half + 12, y + 20, half, 44);
+
+        y += 80;
+        var live = new FlatButton { Kind = BtnKind.Ghost, Text = "SERVIDORES EN VIVO", Radius = 10, Font = Theme.Caption };
+        live.Click += (_, _) => OpenPanel();
+        Place(live, Pad, y, half, 40);
+        var account = new FlatButton { Kind = BtnKind.Ghost, Text = "MI CUENTA", Radius = 10, Font = Theme.Caption };
+        account.Click += (_, _) => OpenPanel();
+        Place(account, Pad + half + 12, y, half, 40);
+
+        y += 54;
+        Place(_status, Pad, y, Content, 78);
+
+        y += 92;
         _connect.Click += async (_, _) => await ConnectAsync();
-        layout.Controls.Add(_connect);
+        Place(_connect, Pad, y, Content, 56);
 
-        _status.AutoSize = false;
-        _status.Height = 40;
-        _status.Dock = DockStyle.Top;
-        _status.ForeColor = Muted;
-        _status.Text = "Listo para conectar.";
-        layout.Controls.Add(_status);
-
+        y += 70;
+        var logCard = new RoundedPanel { Fill = Theme.Field, Radius = 10, Padding = new Padding(10, 8, 6, 8) };
         _log.Multiline = true;
         _log.ReadOnly = true;
         _log.ScrollBars = ScrollBars.Vertical;
-        _log.Height = 110;
-        _log.Dock = DockStyle.Top;
-        _log.BackColor = Panel;
-        _log.ForeColor = Muted;
-        _log.BorderStyle = BorderStyle.FixedSingle;
-        _log.Font = new Font("Consolas", 8.5f);
-        layout.Controls.Add(_log);
+        _log.BorderStyle = BorderStyle.None;
+        _log.BackColor = Theme.Field;
+        _log.ForeColor = Theme.Faint;
+        _log.Font = Theme.Mono;
+        _log.Dock = DockStyle.Fill;
+        logCard.Controls.Add(_log);
+        Place(logCard, Pad, y, Content, 64);
 
-        LoadSettings();
-        FormClosing += OnClosing;
-        Shown += async (_, _) => await CheckVersionAsync();
+        y += 76;
+        _footDot.Text = "●";
+        _footDot.AutoSize = false;
+        _footDot.Font = new Font("Segoe UI", 8f);
+        _footDot.BackColor = Color.Transparent;
+        Place(_footDot, Pad, y, 14, 20);
+        _footText.AutoSize = false;
+        _footText.Font = Theme.Small;
+        _footText.ForeColor = Theme.Dim;
+        _footText.BackColor = Color.Transparent;
+        _footText.TextAlign = ContentAlignment.MiddleLeft;
+        Place(_footText, Pad + 16, y, 250, 20);
+        var ver = new Label
+        {
+            Text = $"Centinela v{AppInfo.Version}", AutoSize = false, Font = Theme.Small, ForeColor = Theme.Faint,
+            BackColor = Color.Transparent, TextAlign = ContentAlignment.MiddleRight,
+        };
+        Place(ver, W - Pad - 150, y, 150, 20);
+    }
+
+    private T Place<T>(T c, int x, int y, int w, int h) where T : Control
+    {
+        if (w > 0 && h > 0) c.SetBounds(x, y, w, h); else c.Location = new Point(x, y);
+        Controls.Add(c);
+        return c;
+    }
+
+    private static Label Caption(string text) => new()
+    {
+        Text = text, Font = Theme.Caption, ForeColor = Theme.Faint, BackColor = Color.Transparent, AutoSize = false,
+    };
+
+    private static Image? LoadLogo()
+    {
+        try
+        {
+            using var s = Assembly.GetExecutingAssembly().GetManifestResourceStream("logo.png");
+            return s == null ? null : new Bitmap(s);
+        }
+        catch { return null; }
+    }
+
+    // ---------- Pintado de la ventana ----------
+
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.Style |= 0x00020000; // WS_MINIMIZEBOX: permite minimizar desde la barra de tareas
+            return cp;
+        }
+    }
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        if (Width <= 0 || Height <= 0) return;
+        using var p = Theme.Round(new RectangleF(0, 0, Width, Height), 18f);
+        Region = new Region(p);
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float s = DeviceDpi / 96f;
+
+        // brillo rojo suave detrás del logo
+        using (var glow = new GraphicsPath())
+        {
+            glow.AddEllipse(-150 * s, -190 * s, 480 * s, 360 * s);
+            using var pg = new PathGradientBrush(glow) { CenterColor = Color.FromArgb(52, Theme.Accent), SurroundColors = new[] { Color.FromArgb(0, Theme.Accent) } };
+            g.FillPath(pg, glow);
+        }
+
+        using (var line = new Pen(Theme.Border)) g.DrawLine(line, 0, HeaderH * s, Width, HeaderH * s);
+        using var border = Theme.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), 18f);
+        using (var pen = new Pen(Theme.Border)) g.DrawPath(pen, border);
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        if (e.Button == MouseButtons.Left && e.Y < HeaderH * (DeviceDpi / 96f)) StartDrag();
+    }
+
+    private void StartDrag()
+    {
+        ReleaseCapture();
+        SendMessage(Handle, 0xA1, 0x2, 0); // WM_NCLBUTTONDOWN, HTCAPTION: arrastrar la ventana
     }
 
     // ---------- Acciones ----------
@@ -104,15 +241,21 @@ public sealed class MainForm : Form
     private void BrowseGame()
     {
         using var dlg = new OpenFileDialog { Title = "Selecciona openmohaa.exe", Filter = "OpenMoHAA|openmohaa.exe|Ejecutables|*.exe", CheckFileExists = true };
-        if (File.Exists(_gamePath.Text)) dlg.InitialDirectory = Path.GetDirectoryName(_gamePath.Text);
-        if (dlg.ShowDialog(this) == DialogResult.OK) _gamePath.Text = dlg.FileName;
+        if (File.Exists(_gamePath.Value)) dlg.InitialDirectory = Path.GetDirectoryName(_gamePath.Value);
+        if (dlg.ShowDialog(this) == DialogResult.OK) _gamePath.Value = dlg.FileName;
+    }
+
+    private static void OpenPanel()
+    {
+        try { Process.Start(new ProcessStartInfo(AppInfo.BackendUrl) { UseShellExecute = true }); }
+        catch { /* sin navegador predeterminado */ }
     }
 
     private async Task ConnectAsync()
     {
         if (_running is { IsCompleted: false }) return;
 
-        var req = new ConnectRequest(_gamePath.Text.Trim(), _server.Text.Trim(), _serverPass.Text, _nick.Text.Trim(), _userId.Text.Trim(), _apiKey.Text.Trim());
+        var req = new ConnectRequest(_gamePath.Value.Trim(), _server.Value.Trim(), _serverPass.Value, _nick.Value.Trim(), _userId.Value.Trim(), _apiKey.Value.Trim());
         var err = GameSession.Validate(req);
         if (err != null) { SetStatus(SessionState.Error, err); return; }
 
@@ -143,6 +286,7 @@ public sealed class MainForm : Form
             var v = await api.GetVersionAsync();
             var min = v.GetProperty("minVersion").GetString() ?? "0";
             var latest = v.GetProperty("latestVersion").GetString() ?? "0";
+            SetFooter(Theme.Ok, "Servidor Centinela conectado");
             if (!VersionGte(AppInfo.Version, min))
             {
                 SetStatus(SessionState.Error, $"Tu launcher ({AppInfo.Version}) está desactualizado. Descarga la versión {latest}.");
@@ -156,6 +300,7 @@ public sealed class MainForm : Form
         }
         catch (Exception ex)
         {
+            SetFooter(Theme.Bad, "Sin conexión con el servidor Centinela");
             AppendLog("No se pudo consultar la versión: " + ex.Message);
         }
     }
@@ -165,7 +310,7 @@ public sealed class MainForm : Form
         if (!v.TryGetProperty("downloadUrl", out var u) || u.GetString() is not { Length: > 0 } url) return;
         if (!url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return;
         if (MessageBox.Show(this, "¿Abrir la página de descarga de la nueva versión?", "Actualización requerida", MessageBoxButtons.YesNo, MessageBoxIcon.Information) == DialogResult.Yes)
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(url) { UseShellExecute = true });
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
     }
 
     private void OnStatus(StatusEventArgs e)
@@ -204,15 +349,39 @@ public sealed class MainForm : Form
 
     private void SetStatus(SessionState st, string text)
     {
-        _status.Text = text;
-        _status.ForeColor = st switch
+        _status.Dot = st switch
         {
-            SessionState.Protected => Ok,
-            SessionState.Error => Bad,
-            SessionState.Reconnecting or SessionState.Checking or SessionState.Starting => Warn,
-            _ => Muted,
+            SessionState.Protected => Theme.Ok,
+            SessionState.Error => Theme.Bad,
+            SessionState.Reconnecting or SessionState.Checking or SessionState.Starting => Theme.Warn,
+            _ => Theme.Faint,
         };
-        _connect.Text = st == SessionState.Protected ? "PROTEGIDO ✔" : "CONECTAR";
+        _status.Heading = st switch
+        {
+            SessionState.Protected => "PROTEGIDO",
+            SessionState.Error => "NO SE PUDO ENTRAR",
+            SessionState.Reconnecting => "RECONECTANDO",
+            SessionState.Checking => "REVISANDO ARCHIVOS",
+            SessionState.Starting => "ABRIENDO SESIÓN",
+            SessionState.Stopped => "SESIÓN CERRADA",
+            _ => "LISTO PARA JUGAR",
+        };
+        _status.Detail = text;
+        _connect.Text = st switch
+        {
+            SessionState.Protected => "PROTEGIDO ✔",
+            SessionState.Checking or SessionState.Starting => "REVISANDO…",
+            _ => "JUGAR CON CENTINELA",
+        };
+        _connect.Kind = st == SessionState.Protected ? BtnKind.Success : BtnKind.Primary;
+        _connect.Invalidate();
+        if (st == SessionState.Protected) SetFooter(Theme.Ok, "Protección activa");
+    }
+
+    private void SetFooter(Color dot, string text)
+    {
+        _footDot.ForeColor = dot;
+        _footText.Text = text;
     }
 
     private void AppendLog(string line)
@@ -229,24 +398,24 @@ public sealed class MainForm : Form
 
     private void LoadSettings()
     {
-        _gamePath.Text = _settings.GamePath;
-        _server.Text = _settings.ServerAddress;
-        _serverPass.Text = _settings.ServerPassword;
-        _nick.Text = _settings.Nickname;
-        _userId.Text = _settings.UserId;
-        _apiKey.Text = _settings.ApiKey;
+        _gamePath.Value = _settings.GamePath;
+        _server.Value = _settings.ServerAddress;
+        _serverPass.Value = _settings.ServerPassword;
+        _nick.Value = _settings.Nickname;
+        _userId.Value = _settings.UserId;
+        _apiKey.Value = _settings.ApiKey;
     }
 
     private void SaveSettings()
     {
         try
         {
-            _settings.GamePath = _gamePath.Text.Trim();
-            _settings.ServerAddress = _server.Text.Trim();
-            _settings.ServerPassword = _serverPass.Text;
-            _settings.Nickname = _nick.Text.Trim();
-            _settings.UserId = _userId.Text.Trim();
-            _settings.ApiKey = _apiKey.Text.Trim();
+            _settings.GamePath = _gamePath.Value.Trim();
+            _settings.ServerAddress = _server.Value.Trim();
+            _settings.ServerPassword = _serverPass.Value;
+            _settings.Nickname = _nick.Value.Trim();
+            _settings.UserId = _userId.Value.Trim();
+            _settings.ApiKey = _apiKey.Value.Trim();
             _settings.Save();
         }
         catch (Exception ex) { AppendLog("No se pudo guardar la configuración: " + ex.Message); }
@@ -255,45 +424,5 @@ public sealed class MainForm : Form
     private static bool VersionGte(string a, string b)
     {
         return Version.TryParse(a, out var va) && Version.TryParse(b, out var vb) ? va >= vb : true;
-    }
-
-    // ---------- Helpers de UI ----------
-
-    private static TextBox Input(bool password = false) => new()
-    {
-        BackColor = Color.FromArgb(12, 14, 16),
-        ForeColor = Fg,
-        BorderStyle = BorderStyle.FixedSingle,
-        Dock = DockStyle.Fill,
-        UseSystemPasswordChar = password,
-    };
-
-    private static Label Section(string text) => new()
-    {
-        Text = text,
-        ForeColor = Accent,
-        Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
-        AutoSize = true,
-        Margin = new Padding(0, 10, 0, 4),
-    };
-
-    private static Button SmallButton(string text)
-    {
-        var b = new Button { Text = text, FlatStyle = FlatStyle.Flat, ForeColor = Fg, BackColor = Panel, Width = 90, Dock = DockStyle.Right, Cursor = Cursors.Hand };
-        b.FlatAppearance.BorderColor = Line;
-        return b;
-    }
-
-    private static Control Field(string label, TextBox box, Control? extra = null)
-    {
-        var p = new TableLayoutPanel { ColumnCount = extra == null ? 1 : 2, RowCount = 2, Dock = DockStyle.Top, AutoSize = true, Margin = new Padding(0, 0, 0, 6), BackColor = Bg };
-        p.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        if (extra != null) p.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 96));
-        var l = new Label { Text = label, ForeColor = Muted, AutoSize = true, Margin = new Padding(0, 0, 0, 2) };
-        p.Controls.Add(l, 0, 0);
-        if (extra != null) p.SetColumnSpan(l, 2);
-        p.Controls.Add(box, 0, 1);
-        if (extra != null) { extra.Margin = new Padding(6, 0, 0, 0); extra.Height = box.Height; p.Controls.Add(extra, 1, 1); }
-        return p;
     }
 }
